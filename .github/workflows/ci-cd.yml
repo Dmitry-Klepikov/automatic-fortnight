@@ -1,0 +1,161 @@
+name: Java CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:  # Ручной запуск
+
+jobs:
+  build-and-test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        java-version: [17]
+    
+    runs-on: ${{ matrix.os }}
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      
+    - name: Set up JDK ${{ matrix.java-version }}
+      uses: actions/setup-java@v4
+      with:
+        java-version: ${{ matrix.java-version }}
+        distribution: 'temurin'
+        cache: maven
+        
+    - name: Cache Maven dependencies
+      uses: actions/cache@v3
+      with:
+        path: ~/.m2
+        key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml') }}
+        restore-keys: |
+          ${{ runner.os }}-m2-
+          
+    - name: Build with Maven
+      run: mvn clean compile
+      
+    - name: Run unit tests
+      run: mvn test
+      continue-on-error: false
+      
+    - name: Show test results
+      run: |
+        echo "=== Test Results Summary ==="
+        if [ -f target/surefire-reports/TEST-*.xml ]; then
+          echo "Test reports found"
+        else
+          echo "No test reports generated"
+        fi
+        
+    - name: Package application
+      run: mvn package -DskipTests
+      
+    - name: Upload JAR artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: dz-app-${{ matrix.os }}
+        path: target/*.jar
+        
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    
+    steps:
+    - name: Download JAR artifacts
+      uses: actions/download-artifact@v4
+      with:
+        pattern: dz-app-*
+        merge-multiple: true
+        
+    - name: List downloaded files
+      run: |
+        echo "=== Downloaded artifacts ==="
+        find . -name "*.jar" -type f
+        echo "============================"
+        
+    # ВАРИАНТ 1: Создание GitHub Release (самый простой, не требует секретов)
+    - name: Create GitHub Release
+      id: create_release
+      uses: actions/create-release@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        tag_name: v1.0.${{ github.run_number }}
+        release_name: Release v1.0.${{ github.run_number }}
+        body: |
+          Automated release from CI/CD pipeline
+          
+          Build triggered by: @${{ github.actor }}
+          Commit: ${{ github.sha }}
+          Workflow run: ${{ github.run_number }}
+        draft: false
+        prerelease: false
+        
+    - name: Find and upload JAR files
+      run: |
+        echo "=== Finding JAR files ==="
+        find . -name "*.jar" -type f | while read jar_file; do
+          echo "Uploading: $jar_file"
+          filename=$(basename "$jar_file")
+          curl -s \
+            -X POST \
+            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Content-Type: application/java-archive" \
+            --data-binary @"$jar_file" \
+            "${{ steps.create_release.outputs.upload_url }}?name=$filename"
+        done
+        
+    # ВАРИАНТ 2: Деплой на SSH сервер
+    # - name: Deploy to SSH server
+    #   uses: appleboy/ssh-action@v0.1.6
+    #   with:
+    #     host: ${{ secrets.SSH_HOST }}
+    #     username: ${{ secrets.SSH_USERNAME }}
+    #     key: ${{ secrets.SSH_PRIVATE_KEY }}
+    #     port: ${{ secrets.SSH_PORT || 22 }}
+    #     script: |
+    #       echo "=== Starting deployment ==="
+    #       mkdir -p ~/app
+    #       echo "JAR files on server before:"
+    #       ls -la ~/app/*.jar 2>/dev/null || echo "No JAR files found"
+    #       echo "Deployment completed"
+    
+    # ВАРИАНТ 3: Просто сохранение артефактов (без деплоя)
+    - name: Store artifacts as workflow artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: final-build-artifacts
+        path: |
+          *.jar
+          !node_modules/
+        retention-days: 30
+        
+  status-notification:
+    runs-on: ubuntu-latest
+    needs: [build-and-test, deploy]
+    if: always()
+    
+    steps:
+    - name: Print workflow status
+      run: |
+        echo "=== Workflow Status ==="
+        echo "Build and Test: ${{ needs.build-and-test.result }}"
+        echo "Deploy: ${{ needs.deploy.result }}"
+        echo "Overall: ${{ job.status }}"
+        echo "======================="
+        
+    - name: Send status to workflow summary
+      run: |
+        echo "## CI/CD Pipeline Results" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Build & Test**: ${{ needs.build-and-test.result || 'success' }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Deploy**: ${{ needs.deploy.result || 'success' }}" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Platforms tested**: Ubuntu, Windows, macOS" >> $GITHUB_STEP_SUMMARY
+        echo "**Java Version**: 17" >> $GITHUB_STEP_SUMMARY
+        echo "**Triggered by**: @${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
